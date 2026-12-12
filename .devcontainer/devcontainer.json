@@ -1,0 +1,6 @@
+{
+  "name": "stadio Do Anime",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:22",
+  "forwardPorts": [3000],
+  "postCreateCommand": "npm install"
+}
