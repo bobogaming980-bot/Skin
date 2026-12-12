@@ -1,0 +1,8 @@
+{
+  "name": "Do Anime",
+  "description": "منصة عربية لرفع ومشاهدة ومشاركة فيديوهات وحلقات الأنمي بجودة عالية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
