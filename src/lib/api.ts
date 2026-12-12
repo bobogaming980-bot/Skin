@@ -189,20 +189,110 @@ export interface UploadVideoPayload {
   creatorName: string;
 }
 
+const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB per request (safe under Cloud Run 32MB limit)
+
+function sendSingleFormRequest<T>(
+  url: string,
+  formData: FormData,
+  token: string,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<{ status: number; data: T & { error?: string } }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.timeout = 10 * 60 * 1000;
+    xhr.setRequestHeader('X-Client-Id', getClientId());
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+    if (onProgress) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress(event.loaded, event.total);
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}') as T & { error?: string };
+        resolve({ status: xhr.status, data: parsed });
+      } catch {
+        reject(new Error('تعذر قراءة استجابة الخادم أثناء الرفع.'));
+      }
+    };
+
+    xhr.ontimeout = () => reject(new Error('انتهت مهلة الاتصال أثناء رفع الفيديو.'));
+    xhr.onerror = () => reject(new Error('انقطع الاتصال بالخادم أثناء رفع الفيديو.'));
+    xhr.send(formData);
+  });
+}
+
+async function uploadChunkWithRetry(
+  uploadId: string,
+  chunkIndex: number,
+  chunkBlob: Blob,
+  onChunkProgress: (loadedBytes: number) => void
+): Promise<void> {
+  const maxAttempts = 4;
+  let forceRefresh = false;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const token = await getFreshIdToken(forceRefresh);
+    if (!token) {
+      throw new Error('يرجى تسجيل الدخول بحساب المالك أولاً.');
+    }
+
+    const formData = new FormData();
+    formData.append('uploadId', uploadId);
+    formData.append('chunkIndex', String(chunkIndex));
+    formData.append('chunk', chunkBlob, `chunk_${chunkIndex}.bin`);
+
+    try {
+      const { status, data } = await sendSingleFormRequest<{ ok?: boolean }>(
+        '/api/videos/upload/chunk',
+        formData,
+        token,
+        (loaded) => onChunkProgress(Math.min(loaded, chunkBlob.size))
+      );
+
+      if (status >= 200 && status < 300) {
+        return;
+      }
+      if (status === 401 && attempt < maxAttempts) {
+        forceRefresh = true;
+        continue;
+      }
+      if (status >= 500 && attempt < maxAttempts) {
+        await new Promise((r) => window.setTimeout(r, 1000 * attempt));
+        continue;
+      }
+      const err = new Error(data?.error || 'فشل رفع جزء من الفيديو.');
+      (err as Error & { nonRetryable?: boolean }).nonRetryable = true;
+      throw err;
+    } catch (err) {
+      if (
+        (err instanceof Error && (err as Error & { nonRetryable?: boolean }).nonRetryable) ||
+        attempt === maxAttempts
+      ) {
+        throw err instanceof Error ? err : new Error('انقطع الاتصال بالخادم أثناء رفع الفيديو.');
+      }
+      await new Promise((r) => window.setTimeout(r, 1000 * attempt));
+    }
+  }
+}
+
 export async function uploadVideoWithProgress(
   payload: UploadVideoPayload,
   onProgress: (percent: number) => void
 ): Promise<AnimeVideo> {
-  const token = await getFreshIdToken(true);
+  let token = await getFreshIdToken(true);
   if (!token) {
     throw new Error('يرجى تسجيل الدخول بحساب المالك أولاً.');
   }
 
-  return new Promise((resolve, reject) => {
+  // External video URL path (no local file upload needed)
+  if (!payload.videoFile) {
     const formData = new FormData();
-    if (payload.videoFile) {
-      formData.append('video', payload.videoFile);
-    }
     if (payload.thumbnailFile) {
       const thumbName =
         payload.thumbnailFile instanceof File ? payload.thumbnailFile.name : 'auto-frame.jpg';
@@ -220,34 +310,81 @@ export async function uploadVideoWithProgress(
     formData.append('durationSec', String(payload.durationSec));
     formData.append('creatorName', payload.creatorName);
 
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/videos/upload', true);
-    xhr.timeout = 30 * 60 * 1000;
-    xhr.setRequestHeader('X-Client-Id', getClientId());
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    const { status, data } = await sendSingleFormRequest<{ video?: AnimeVideo }>(
+      '/api/videos/upload',
+      formData,
+      token,
+      (loaded, total) => onProgress(Math.min(99, Math.round((loaded / total) * 100)))
+    );
+    if (status >= 200 && status < 300 && data.video) {
+      onProgress(100);
+      return data.video;
+    }
+    throw new Error(data?.error || 'فشل نشر الفيديو.');
+  }
 
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
-      }
-    };
+  // Chunked file upload path (4MB chunks, works reliably up to 1GB through Cloud Run)
+  const file = payload.videoFile;
+  const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
 
-    xhr.onload = () => {
-      try {
-        const parsed = JSON.parse(xhr.responseText || '{}');
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.video) {
-          onProgress(100);
-          resolve(parsed.video as AnimeVideo);
-        } else {
-          reject(new Error(parsed.error || 'فشل رفع الفيديو.'));
-        }
-      } catch {
-        reject(new Error('تعذر قراءة استجابة الخادم أثناء الرفع.'));
-      }
-    };
-
-    xhr.ontimeout = () => reject(new Error('انتهت مهلة الاتصال أثناء رفع الفيديو.'));
-    xhr.onerror = () => reject(new Error('انقطع الاتصال بالخادم أثناء رفع الفيديو.'));
-    xhr.send(formData);
+  const initRes = await fetchWithAuthRetry('/api/videos/upload/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mimeType: file.type,
+      totalSize: file.size,
+      totalChunks,
+    }),
   });
+  const { uploadId } = await parseJson<{ uploadId: string }>(initRes);
+
+  let completedBytes = 0;
+  for (let i = 0; i < totalChunks; i += 1) {
+    const start = i * UPLOAD_CHUNK_SIZE;
+    const end = Math.min(file.size, start + UPLOAD_CHUNK_SIZE);
+    const chunkBlob = file.slice(start, end);
+
+    await uploadChunkWithRetry(uploadId, i, chunkBlob, (chunkLoaded) => {
+      const pct = Math.min(96, Math.round(((completedBytes + chunkLoaded) / file.size) * 96));
+      onProgress(pct);
+    });
+
+    completedBytes += chunkBlob.size;
+    onProgress(Math.min(96, Math.round((completedBytes / file.size) * 96)));
+  }
+
+  token = await getFreshIdToken(true);
+  if (!token) {
+    throw new Error('يرجى تسجيل الدخول بحساب المالك أولاً.');
+  }
+
+  const completeForm = new FormData();
+  completeForm.append('uploadId', uploadId);
+  if (payload.thumbnailFile) {
+    const thumbName =
+      payload.thumbnailFile instanceof File ? payload.thumbnailFile.name : 'auto-frame.jpg';
+    completeForm.append('thumbnail', payload.thumbnailFile, thumbName);
+  }
+  completeForm.append('title', payload.title);
+  completeForm.append('seriesTitle', payload.seriesTitle);
+  completeForm.append('description', payload.description);
+  completeForm.append('genre', payload.genre);
+  completeForm.append('episodeNumber', String(payload.episodeNumber));
+  completeForm.append('seasonNumber', String(payload.seasonNumber));
+  completeForm.append('language', payload.language);
+  completeForm.append('quality', payload.quality);
+  completeForm.append('durationSec', String(payload.durationSec));
+  completeForm.append('creatorName', payload.creatorName);
+
+  onProgress(98);
+  const completeRes = await sendSingleFormRequest<{ video?: AnimeVideo }>(
+    '/api/videos/upload/complete',
+    completeForm,
+    token
+  );
+  if (completeRes.status >= 200 && completeRes.status < 300 && completeRes.data.video) {
+    onProgress(100);
+    return completeRes.data.video;
+  }
+  throw new Error(completeRes.data?.error || 'تعذر إتمام حفظ الفيديو.');
 }

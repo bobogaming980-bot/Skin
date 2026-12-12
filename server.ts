@@ -34,7 +34,13 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
+const UPLOADS_CHUNKS_DIR = path.resolve(UPLOADS_DIR, '.chunks');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_CHUNKS_DIR, { recursive: true });
+
+const MAX_VIDEO_BYTES = 1024 * 1024 * 1024; // 1 GB
+const MAX_CHUNK_BYTES = 10 * 1024 * 1024; // 10 MB per chunk safety cap
+const CHUNK_SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 const ALLOWED_GENRES = [
   'أكشن',
@@ -181,6 +187,98 @@ const uploadMiddleware = multer({
     cb(new Error('صيغة الملف غير مدعومة. الصيغ المسموحة: MP4, WebM, MOV للفيديو و JPG, PNG, WebP للصورة.'));
   },
 });
+
+const chunkMemoryMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_CHUNK_BYTES,
+    files: 1,
+  },
+});
+
+interface ChunkUploadMeta {
+  uploadId: string;
+  ownerUid: string;
+  ext: string;
+  totalSize: number;
+  totalChunks: number;
+  createdAt: number;
+}
+
+function getConfinedChunkDir(uploadId: string): string | null {
+  if (!/^[a-f0-9-]{36}$/.test(uploadId)) return null;
+  const resolved = path.resolve(UPLOADS_CHUNKS_DIR, uploadId);
+  if (!resolved.startsWith(UPLOADS_CHUNKS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function cleanupExpiredChunkSessions(): void {
+  try {
+    const now = Date.now();
+    for (const entry of fs.readdirSync(UPLOADS_CHUNKS_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.resolve(UPLOADS_CHUNKS_DIR, entry.name);
+      if (!dir.startsWith(UPLOADS_CHUNKS_DIR + path.sep)) continue;
+      const stat = fs.statSync(dir);
+      if (now - stat.mtimeMs > CHUNK_SESSION_TTL_MS) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+async function assembleChunksToFile(
+  chunkDir: string,
+  totalChunks: number,
+  targetPath: string
+): Promise<number> {
+  let assembledBytes = 0;
+  const writeStream = fs.createWriteStream(targetPath, { flags: 'wx' });
+
+  try {
+    for (let i = 0; i < totalChunks; i += 1) {
+      const chunkPath = path.resolve(chunkDir, `chunk_${String(i).padStart(6, '0')}`);
+      if (!chunkPath.startsWith(chunkDir + path.sep) || !fs.existsSync(chunkPath)) {
+        throw new Error(`الجزء رقم ${i + 1} مفقود من الرفع.`);
+      }
+      const stat = fs.statSync(chunkPath);
+      assembledBytes += stat.size;
+      if (assembledBytes > MAX_VIDEO_BYTES) {
+        throw new Error('الحد الأقصى لحجم الفيديو هو 1 جيجابايت.');
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const readStream = fs.createReadStream(chunkPath);
+        readStream.on('error', reject);
+        readStream.on('data', (chunk) => {
+          if (!writeStream.write(chunk)) {
+            readStream.pause();
+            writeStream.once('drain', () => readStream.resume());
+          }
+        });
+        readStream.on('end', () => resolve());
+      });
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      writeStream.once('error', reject);
+      writeStream.end(() => resolve());
+    });
+    return assembledBytes;
+  } catch (err) {
+    writeStream.destroy();
+    if (fs.existsSync(targetPath)) {
+      try {
+        fs.unlinkSync(targetPath);
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  }
+}
 
 function cleanupUploadedFiles(files: Record<string, Express.Multer.File[]> | undefined): void {
   if (!files) return;
@@ -368,6 +466,255 @@ async function startServer() {
         cleanupUploadedFiles(files);
         console.error('POST /api/videos/upload failed:', error);
         res.status(500).json({ error: 'تعذر حفظ الفيديو. يرجى المحاولة مرة أخرى.' });
+      }
+    }
+  );
+
+  // OWNER-ONLY Chunked Video Upload (bypasses 32MB Cloud Run single-request proxy limit)
+  app.post('/api/videos/upload/init', requireOwner, (req: AuthRequest, res: Response) => {
+    try {
+      cleanupExpiredChunkSessions();
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : '';
+      const totalSize = Number(req.body?.totalSize);
+      const totalChunks = Number(req.body?.totalChunks);
+
+      const ext = VIDEO_MIME_EXT[mimeType];
+      if (!ext) {
+        res.status(400).json({ error: 'صيغة الفيديو غير مدعومة. الصيغ المسموحة: MP4, WebM, MOV.' });
+        return;
+      }
+
+      if (!Number.isFinite(totalSize) || totalSize <= 0 || totalSize > MAX_VIDEO_BYTES) {
+        res.status(400).json({ error: 'الحد الأقصى لحجم الفيديو هو 1 جيجابايت.' });
+        return;
+      }
+
+      if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 300) {
+        res.status(400).json({ error: 'بيانات تقسيم الملف غير صالحة.' });
+        return;
+      }
+
+      const uploadId = crypto.randomUUID();
+      const chunkDir = getConfinedChunkDir(uploadId);
+      if (!chunkDir) {
+        res.status(500).json({ error: 'تعذر بدء جلسة الرفع.' });
+        return;
+      }
+
+      fs.mkdirSync(chunkDir, { recursive: true });
+      const meta: ChunkUploadMeta = {
+        uploadId,
+        ownerUid: req.user!.uid,
+        ext,
+        totalSize,
+        totalChunks,
+        createdAt: Date.now(),
+      };
+      fs.writeFileSync(path.resolve(chunkDir, 'meta.json'), JSON.stringify(meta), 'utf8');
+      res.status(201).json({ uploadId });
+    } catch (error) {
+      console.error('POST /api/videos/upload/init failed:', error);
+      res.status(500).json({ error: 'تعذر تهيئة رفع الفيديو.' });
+    }
+  });
+
+  app.post(
+    '/api/videos/upload/chunk',
+    requireOwner,
+    (req: Request, res: Response, next: NextFunction) => {
+      chunkMemoryMiddleware.single('chunk')(req, res, (err: unknown) => {
+        if (err) {
+          res.status(400).json({ error: 'حجم جزء الفيديو يتجاوز الحد المسموح.' });
+          return;
+        }
+        next();
+      });
+    },
+    (req: AuthRequest, res: Response) => {
+      try {
+        const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId.trim() : '';
+        const chunkIndex = Number(req.body?.chunkIndex);
+        const chunkFile = req.file;
+
+        if (!chunkFile || !chunkFile.buffer) {
+          res.status(400).json({ error: 'لم يتم استلام بيانات جزء الفيديو.' });
+          return;
+        }
+
+        const chunkDir = getConfinedChunkDir(uploadId);
+        if (!chunkDir || !fs.existsSync(chunkDir)) {
+          res.status(404).json({ error: 'جلسة الرفع غير موجودة أو انتهت صلاحيتها.' });
+          return;
+        }
+
+        const metaPath = path.resolve(chunkDir, 'meta.json');
+        if (!fs.existsSync(metaPath)) {
+          res.status(404).json({ error: 'بيانات جلسة الرفع مفقودة.' });
+          return;
+        }
+
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ChunkUploadMeta;
+        if (meta.ownerUid !== req.user?.uid) {
+          res.status(403).json({ error: 'غير مصرح لك بالكتابة في جلسة الرفع هذه.' });
+          return;
+        }
+
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
+          res.status(400).json({ error: 'رقم الجزء غير صالح.' });
+          return;
+        }
+
+        const chunkPath = path.resolve(chunkDir, `chunk_${String(chunkIndex).padStart(6, '0')}`);
+        if (!chunkPath.startsWith(chunkDir + path.sep)) {
+          res.status(400).json({ error: 'مسار الجزء غير صالح.' });
+          return;
+        }
+
+        fs.writeFileSync(chunkPath, chunkFile.buffer);
+        res.json({ ok: true, chunkIndex });
+      } catch (error) {
+        console.error('POST /api/videos/upload/chunk failed:', error);
+        res.status(500).json({ error: 'فشل حفظ جزء الفيديو.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/videos/upload/complete',
+    requireOwner,
+    (req: Request, res: Response, next: NextFunction) => {
+      uploadMiddleware.fields([{ name: 'thumbnail', maxCount: 1 }])(req, res, (err: unknown) => {
+        if (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'تعذر معالجة صورة الغلاف.',
+          });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: AuthRequest, res: Response) => {
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const thumbFile = files?.thumbnail?.[0];
+      const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId.trim() : '';
+      const chunkDir = getConfinedChunkDir(uploadId);
+      let assembledFilename: string | null = null;
+
+      try {
+        const synced = await syncDecodedUser(req);
+        if (!synced || !synced.isOwner) {
+          cleanupUploadedFiles(files);
+          res.status(403).json({ error: 'رفع الفيديوهات متاح لمالك المنصة فقط.' });
+          return;
+        }
+
+        if (!chunkDir || !fs.existsSync(chunkDir)) {
+          cleanupUploadedFiles(files);
+          res.status(404).json({ error: 'جلسة الرفع غير موجودة.' });
+          return;
+        }
+
+        const metaPath = path.resolve(chunkDir, 'meta.json');
+        if (!fs.existsSync(metaPath)) {
+          cleanupUploadedFiles(files);
+          res.status(404).json({ error: 'بيانات جلسة الرفع غير موجودة.' });
+          return;
+        }
+
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ChunkUploadMeta;
+        if (meta.ownerUid !== req.user?.uid) {
+          cleanupUploadedFiles(files);
+          res.status(403).json({ error: 'غير مصرح لك بإتمام جلسة الرفع هذه.' });
+          return;
+        }
+
+        const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+        const seriesTitle = typeof req.body?.seriesTitle === 'string' ? req.body.seriesTitle.trim() : '';
+        const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+        const genre = typeof req.body?.genre === 'string' ? req.body.genre.trim() : 'أكشن';
+        const language = typeof req.body?.language === 'string' ? req.body.language.trim() : 'مترجم عربي';
+        const quality = typeof req.body?.quality === 'string' ? req.body.quality.trim() : '1080p';
+        const episodeNumber = Math.max(1, Math.min(9999, Number(req.body?.episodeNumber) || 1));
+        const seasonNumber = Math.max(1, Math.min(99, Number(req.body?.seasonNumber) || 1));
+        const durationSec = Math.max(1, Math.min(36000, Math.round(Number(req.body?.durationSec) || 120)));
+        const creatorNameInput = typeof req.body?.creatorName === 'string' ? req.body.creatorName.trim() : '';
+
+        if (title.length < 2 || title.length > 120) {
+          cleanupUploadedFiles(files);
+          res.status(400).json({ error: 'عنوان الفيديو يجب أن يكون بين حرفين و120 حرفاً.' });
+          return;
+        }
+
+        const finalFilename = `${crypto.randomUUID()}${meta.ext}`;
+        const targetPath = path.resolve(UPLOADS_DIR, finalFilename);
+        if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+          cleanupUploadedFiles(files);
+          res.status(500).json({ error: 'مسار الحفظ غير صالح.' });
+          return;
+        }
+
+        await assembleChunksToFile(chunkDir, meta.totalChunks, targetPath);
+        assembledFilename = finalFilename;
+
+        try {
+          fs.rmSync(chunkDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup
+        }
+
+        const safeGenre = ALLOWED_GENRES.includes(genre) ? genre : 'أكشن';
+        const safeLanguage = ALLOWED_LANGUAGES.includes(language) ? language : 'مترجم عربي';
+        const safeQuality = ALLOWED_QUALITIES.includes(quality) ? quality : '1080p';
+        const creatorName =
+          creatorNameInput.slice(0, 40) || synced.dbUser.displayName || 'stadio Do Anime';
+
+        const totalVideos = await getVideoCount();
+        const thumbnailUrl = thumbFile
+          ? `/api/media/${thumbFile.filename}`
+          : FALLBACK_THUMBS[totalVideos % FALLBACK_THUMBS.length];
+
+        const created = await createVideo({
+          title,
+          seriesTitle: seriesTitle.slice(0, 80) || title,
+          description: description.slice(0, 1500) || 'تم نشر هذا العمل عبر لوحة مالك stadio Do Anime.',
+          genre: safeGenre,
+          episodeNumber,
+          seasonNumber,
+          language: safeLanguage,
+          quality: safeQuality,
+          durationSec,
+          thumbnailUrl,
+          videoUrl: `/api/media/${finalFilename}`,
+          mediaFilename: finalFilename,
+          thumbFilename: thumbFile ? thumbFile.filename : null,
+          creatorName,
+          ownerUserId: synced.dbUser.id,
+        });
+
+        res.status(201).json({ video: created });
+      } catch (error) {
+        cleanupUploadedFiles(files);
+        if (assembledFilename) {
+          const resolved = path.resolve(UPLOADS_DIR, assembledFilename);
+          if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+            try {
+              fs.unlinkSync(resolved);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (chunkDir && fs.existsSync(chunkDir)) {
+          try {
+            fs.rmSync(chunkDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+        console.error('POST /api/videos/upload/complete failed:', error);
+        const msg =
+          error instanceof Error && error.message ? error.message : 'تعذر إتمام حفظ الفيديو.';
+        res.status(500).json({ error: msg });
       }
     }
   );
