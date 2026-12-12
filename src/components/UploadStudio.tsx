@@ -30,6 +30,7 @@ interface UploadStudioProps {
   authError: string | null;
   onSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
+  onSwitchAccount: () => Promise<void>;
   onBackToHome: () => void;
   onUploaded: (video: AnimeVideo) => void;
   onSelectVideo: (video: AnimeVideo) => void;
@@ -114,6 +115,7 @@ export function UploadStudio({
   authError,
   onSignIn,
   onSignOut,
+  onSwitchAccount,
   onBackToHome,
   onUploaded,
   onSelectVideo,
@@ -366,26 +368,43 @@ export function UploadStudio({
             <span className="font-mono text-neutral-200" dir="ltr">
               {currentUser.email}
             </span>
-            . يمكنك مشاهدة الحلقات، الإعجاب، التعليق، وحفظ قائمتك الخاصة بشكل دائم، بينما الرفع
-            والحذف حصريان لمالك المنصة.
+            . هذا الحساب مسجل كمشاهد فقط؛ لرفع الفيديوهات يرجى تبديل الحساب واختيار حساب المالك
+            المعتمد للمنصة.
           </p>
+
+          {authError && (
+            <p
+              role="alert"
+              className="mt-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200"
+            >
+              {authError}
+            </p>
+          )}
 
           <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
             <button
               type="button"
-              onClick={onBackToHome}
-              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#F87171] py-3 text-xs font-bold text-black transition-colors hover:bg-[#FCA5A5]"
+              disabled={signingIn}
+              onClick={async () => {
+                setSigningIn(true);
+                try {
+                  await onSwitchAccount();
+                } finally {
+                  setSigningIn(false);
+                }
+              }}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#F87171] py-3 text-xs font-bold text-black transition-colors hover:bg-[#FCA5A5] disabled:opacity-50"
             >
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              تصفح المكتبة
+              <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+              {signingIn ? 'جاري فتح الحسابات...' : 'اختيار حساب Google المالك'}
             </button>
             <button
               type="button"
-              onClick={() => void onSignOut()}
+              onClick={onBackToHome}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/15 bg-black px-4 py-3 text-xs font-semibold text-neutral-300 transition-colors hover:border-[#F87171]/60 hover:text-white"
             >
-              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              تبديل الحساب
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              تصفح المكتبة
             </button>
           </div>
         </div>

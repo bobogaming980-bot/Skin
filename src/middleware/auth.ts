@@ -7,14 +7,26 @@ export interface AuthRequest extends Request {
 }
 
 const DEFAULT_OWNER_EMAIL = 'bobogaming980@gmail.com';
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export function getConfiguredOwnerEmail(): string {
-  return (process.env['OWNER_EMAIL'] || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
+export function getConfiguredOwnerEmails(): string[] {
+  const raw = (process.env['OWNER_EMAIL'] || '').trim();
+  if (raw) {
+    const validEmails = raw
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => EMAIL_PATTERN.test(item));
+    if (validEmails.length > 0) {
+      return validEmails;
+    }
+  }
+  return [DEFAULT_OWNER_EMAIL];
 }
 
 export function isOwnerEmail(email: string | undefined): boolean {
   if (!email) return false;
-  return email.trim().toLowerCase() === getConfiguredOwnerEmail();
+  const normalized = email.trim().toLowerCase();
+  return getConfiguredOwnerEmails().includes(normalized);
 }
 
 function isLikelyJwt(token: string): boolean {

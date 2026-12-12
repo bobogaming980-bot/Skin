@@ -193,7 +193,7 @@ export async function uploadVideoWithProgress(
   payload: UploadVideoPayload,
   onProgress: (percent: number) => void
 ): Promise<AnimeVideo> {
-  const token = await getFreshIdToken();
+  const token = await getFreshIdToken(true);
   if (!token) {
     throw new Error('يرجى تسجيل الدخول بحساب المالك أولاً.');
   }
@@ -222,6 +222,7 @@ export async function uploadVideoWithProgress(
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/videos/upload', true);
+    xhr.timeout = 30 * 60 * 1000;
     xhr.setRequestHeader('X-Client-Id', getClientId());
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
@@ -245,6 +246,7 @@ export async function uploadVideoWithProgress(
       }
     };
 
+    xhr.ontimeout = () => reject(new Error('انتهت مهلة الاتصال أثناء رفع الفيديو.'));
     xhr.onerror = () => reject(new Error('انقطع الاتصال بالخادم أثناء رفع الفيديو.'));
     xhr.send(formData);
   });

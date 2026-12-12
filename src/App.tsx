@@ -139,6 +139,12 @@ export default function App() {
     if (refreshed) setVideos(refreshed);
   };
 
+  const handleSwitchAccount = async () => {
+    setAuthError(null);
+    await logOut();
+    await handleGoogleSignIn();
+  };
+
   const activeVideo = useMemo(
     () => (activeVideoId ? videos.find((v) => v.id === activeVideoId) ?? null : null),
     [videos, activeVideoId]
@@ -430,6 +436,7 @@ export default function App() {
             authError={authError}
             onSignIn={handleGoogleSignIn}
             onSignOut={handleSignOut}
+            onSwitchAccount={handleSwitchAccount}
             onBackToHome={() => navigateTo('home')}
             onUploaded={handleUploaded}
             onSelectVideo={openVideo}
